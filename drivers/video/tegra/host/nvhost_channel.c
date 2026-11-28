@@ -23,6 +23,7 @@
 #include "nvhost_acm.h"
 #include "nvhost_job.h"
 #include "nvhost_hwctx.h"
+#include "nvhost_cdma.h"	/* mocha K-92: nvhost_cdma_mocha_vaciar() */
 #include "chip_support.h"
 
 #include <trace/events/nvhost.h>
@@ -265,6 +266,14 @@ static int mocha_k76b;
 /* true a partir de late_initcall: durante el arranque no se rescata nada. */
 static bool mocha_pronto;
 
+/* mocha K-81 ✓: lo consulta el rescate del CDMA (nvhost_cdma.c ✓, mismo modulo ✓) para saber si
+ * puede completar por CPU los jobs de los OTROS contextos del canal exclusivo de camara ✓.
+ * Con el boton apagado, nvhost_cdma.c no hace nada distinto de antes ✓. */
+int mocha_k76b_enabled(void)
+{
+	return mocha_k76b;
+}
+
 static ssize_t mocha_k76b_show(struct kobject *kobj, struct kobj_attribute *attr,
 				   char *buf)
 {
@@ -355,6 +364,61 @@ static bool mocha_k76b_permitido(void)
  * Si running sigue a true o queda algo en la cola, se devuelve false y se deja el -EBUSY tal cual:
  * preferimos la camara inoperativa hasta reiniciar antes que liberar un pushbuffer en uso.
  */
+/*
+ * mocha K-91 (2026-11-23, medido en el arranque limpio de las 18:57 con camera.log + dmesg):
+ *   [212.42] vi vi.0: mocha K-76a: vi.0 exclusivo ocupado; canal 0 chid 7 refcount 1
+ *            cur_ctx 00000000 cdma: slots_used 2 first_get 0x80096000 last_put 0x80096010
+ *            running 1 torndown 0
+ *   [212.42] vi vi.0: mocha K-76a: vi.0 num_channels=1 num_mapped_chs=1 exclusive=1 keepalive=1
+ *   [217.00] host1x: cdma_timeout_handler: timeout: 22 (vi.0_2) ctx 0xcbdac700
+ *   [217.00] vi vi.0: mocha K-81 FIX: rescate agresivo 1 job(s) en vi.0.0: fences liberados
+ * ...y aun asi la apertura del canal SEGUA dando -EBUSY: el blob de 2015 se queda sin canal y
+ * 'camera3_device_open' sale con -22 -> 'No se puede establecer conexion con la camara'.
+ *
+ * Que significa: el canal VI exclusivo ya esta mapeado DESDE EL PROBE (keepalive=1; el sensor se
+ * enciende al arrancar y deja 'allocated waitbase 7 for vi.0[0]').  'cur_ctx == NULL' dice que
+ * NINGUN cliente es dueno del contexto, y el 'refcount 1' es la referencia que tomo el propio
+ * arranque.  Como el modulo es exclusive=1 con num_channels=1, la rama de arriba rechaza siempre
+ * mapear otro canal y el cliente se queda sin canal para siempre.
+ *
+ * K-76b lo arregla DESMONTANDO el canal (nvhost_putchannel -> unmap -> cdma stop + deinit), y por
+ * eso exige 'cdma.running == false' y 'sync_queue' vacia: la primera version, sin esa comprobacion,
+ * libero el pushbuffer mientras el DMA lo leia y colgo el kernel (hubo que recuperar por fastboot).
+ * En la realidad medida esa condicion NUNCA se cumple ('running 1', 'slots_used 2'), asi que K-76b
+ * no llega a rescatar nunca.
+ *
+ * K-91 NO desmonta nada: hace con el modulo exclusivo lo que la rama no-exclusiva (justo debajo)
+ * hace desde siempre con los demas modulos -> REUTILIZAR el canal ya mapeado sumando una
+ * referencia.  No se libera memoria, no se toca el pushbuffer, no se llama a stop/deinit: no hay
+ * forma de colgar el kernel.  Los jobs residuales ya tienen syncpt y waitbase completados por CPU
+ * (K-81), y el nuevo cliente manda sus pushbuffers por el mismo canal, que es el funcionamiento
+ * normal de host1x (varios contextos comparten canal por clase; aqui vi + isp lo comparten).
+ *
+ * Requisitos: 'cur_ctx == NULL' (nadie es dueno: canal de arranque o huerfano) y modulo vi/isp.
+ * Mandado por el mismo boton mocha_k76b, para poder apagarlo desde /sys sin recompilar.
+ */
+static bool mocha_canal_reutilizable(struct nvhost_device_data *pdata,
+				     struct nvhost_channel *ch)
+{
+	const char *nombre;
+
+	if (!mocha_pronto)
+		return false;
+	if (!ch || !ch->dev || ch->chid == NVHOST_INVALID_CHANNEL)
+		return false;
+	if (ch->cur_ctx)
+		return false;	/* hay un cliente dueno: no se le mete a nadie en medio */
+	if (ch->refcount <= 0)
+		return false;
+
+	/* Solo los modulos de camara (vi.0 / vi.1 / isp.0 / isp.1). */
+	nombre = dev_name(&pdata->pdev->dev);
+	if (strncmp(nombre, "vi", 2) != 0 && strncmp(nombre, "isp", 3) != 0)
+		return false;
+
+	return true;
+}
+
 static bool mocha_canal_huerfano(struct nvhost_device_data *pdata,
 				struct nvhost_channel *ch)
 {
@@ -438,6 +502,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 	if (pdata->num_channels == pdata->num_mapped_chs) {
 		if (pdata->exclusive) {
 			struct nvhost_channel *huerfano = NULL;	/* mocha K-76b */
+			struct nvhost_channel *reutilizable = NULL;	/* mocha K-91 */
 			/*
 			 * mocha K-76a, medido 2026-11-20 en mocha (T124).  Este retorno era
 			 * completamente silencioso, y es el origen de toda la cadena que dejaba la
@@ -472,11 +537,34 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 					ocupado->cdma.torndown);
 				if (mocha_canal_huerfano(pdata, ocupado))
 					huerfano = ocupado;
+				if (mocha_canal_reutilizable(pdata, ocupado))
+					reutilizable = ocupado;	/* mocha K-91 */
 			}
 			dev_err(&pdata->pdev->dev,
 				"mocha K-76a: %s num_channels=%d num_mapped_chs=%d exclusive=%d keepalive=%d\n",
 				dev_name(&pdata->pdev->dev), pdata->num_channels,
 				pdata->num_mapped_chs, pdata->exclusive, pdata->keepalive);
+			/* mocha K-91: si el canal esta mapeado pero NADIE es dueno de su contexto, se
+			 * reutiliza en vez de devolver -EBUSY.  Se hace con host->chlist_mutex sujeto,
+			 * igual que la rama no-exclusiva de abajo.  Si K-76b si puede desmontar con
+			 * seguridad (huerfano != NULL), se le deja pasar a el primero. */
+			if (mocha_k76b && !huerfano && reutilizable) {
+				/* mocha K-92: antes de entregar el canal hay que dejar su anillo CDMA
+				 * sin trabajo muerto.  Sin esto (medido 2026-11-24 07:39) K-91 daba el
+				 * canal, la app empujaba detras del job residual del arranque y los
+				 * syncpts se quedaban en valor 1: 'stuck waiting 1' en isp.0_0 y vi.0_4,
+				 * cero cuadros, y 10 s despues 'cdma_timeout_handler' con K-81.
+				 * cdma->lock se toma dentro del helper; aqui solo sujetamos chlist_mutex. */
+				nvhost_cdma_mocha_vaciar(reutilizable, "reutilizar K-91");
+				reutilizable->refcount++;
+				*channel = reutilizable;
+				mutex_unlock(&host->chlist_mutex);
+				dev_info(&pdata->pdev->dev,
+					"mocha K-91: %s canal exclusivo chid %d REUTILIZADO (cur_ctx NULL, refcount %d); el cliente no se queda sin canal\n",
+					dev_name(&pdata->pdev->dev), reutilizable->chid,
+					reutilizable->refcount);
+				return 0;
+			}
 			mutex_unlock(&host->chlist_mutex);
 
 			/* mocha K-76b: si el dueno del canal esta muerto, se rescata y se reintenta. */

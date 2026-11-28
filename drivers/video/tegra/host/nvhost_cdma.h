@@ -28,6 +28,7 @@
 #include <linux/list.h>
 
 struct nvhost_syncpt;
+struct nvhost_channel;
 struct nvhost_userctx_timeout;
 struct nvhost_job;
 struct mem_mgr;
@@ -114,4 +115,9 @@ unsigned int nvhost_cdma_wait_locked(struct nvhost_cdma *cdma,
 		enum cdma_event event);
 void nvhost_cdma_update_sync_queue(struct nvhost_cdma *cdma,
 		struct nvhost_syncpt *syncpt, struct platform_device *dev);
+
+/* mocha K-92: vaciar el anillo CDMA de un canal exclusivo de camara sin dueno antes de
+ * reutilizarlo (ver el comentario largo en nvhost_cdma.c).  Devuelve 0 si lo vacio. */
+int nvhost_cdma_mocha_vaciar(struct nvhost_channel *ch, const char *motivo);
+
 #endif
