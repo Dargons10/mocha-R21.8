@@ -9,7 +9,14 @@ CONFIG_CGROUP_FREEZER=y
 CONFIG_CGROUP_CPUACCT=y
 CONFIG_RESOURCE_COUNTERS=y
 CONFIG_CGROUP_SCHED=y
-CONFIG_RT_GROUP_SCHED=y
+# mocha A13: RT_GROUP_SCHED se APAGA para A13.  Con =y el control 'cpu' limita el ancho de banda
+# RT por cgroup y en Android 13 `droid.bluetooth` aborta al arrancar con
+# 'FATAL:btu_task.cc unable to enable real time scheduling' porque no tiene rt_runtime asignado
+# (la rama de referencia upstream lo apago por lo mismo en la cadena de 2026-09).
+# Seguimos en cgroup **v1** (cgroups.json de A13 declara blkio/cpu/cpuset/memcg), y NADA de nuestro
+# arbol escribe cpu.rt_runtime_us, asi que apagar el control RT no toca la estrategia de cgroups.
+# NO se arrastra el pack CGROUP2/BPF upstream: mezclar v1 y v2 rompe libprocessgroup al arrancar.
+# CONFIG_RT_GROUP_SCHED is not set
 CONFIG_BLK_DEV_INITRD=y
 # CONFIG_ELF_CORE is not set
 CONFIG_EMBEDDED=y
