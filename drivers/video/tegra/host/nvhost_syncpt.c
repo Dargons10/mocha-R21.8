@@ -432,7 +432,21 @@ int nvhost_syncpt_wait_timeout(struct nvhost_syncpt *sp, u32 id,
 						"is timeout %d too low?\n",
 						low_timeout);
 				}
-				nvhost_debug_dump(syncpt_to_dev(sp));
+				/* mocha K-92b: el vuelco completo de host1x (todos los syncpoints + todos
+				 * los canales) se pidi 3 veces en 13 s y solto 1550 lineas de kernel.
+				 * En mocha eso coincide con la caida del enlace USB/adb (medido 2026-11-24
+				 * 07:39:25, el logcat y el banco se cortan ahi).  Se limita a un vuelco
+				 * cada 10 s por arranque; la informacion que interesa (que syncpoint esta
+				 * atascado y con que valor) ya la imprimen las lineas de encima. */
+				{
+					static unsigned long ultima_vuelco;
+					if (time_after(jiffies, ultima_vuelco + msecs_to_jiffies(10000))) {
+						ultima_vuelco = jiffies;
+						nvhost_debug_dump(syncpt_to_dev(sp));
+					} else {
+						pr_info("host1x: vuelco completo omitido (limite 1 cada 10 s, mocha K-92b)\n");
+					}
+				}
 			}
 			check_count++;
 		}

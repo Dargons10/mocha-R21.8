@@ -496,8 +496,16 @@ static void cdma_timeout_handler(struct work_struct *work)
 	}
 
 	if (nvhost_debug_force_timeout_dump ||
-		cdma->timeout.timeout_debug_dump)
-		nvhost_debug_dump_locked(cdma_to_dev(cdma), ch->chid);
+		cdma->timeout.timeout_debug_dump) {
+		/* mocha K-92b: un vuelco por timeout esta bien, pero encadenarlos no: cada uno
+		 * son cientos de lineas y en mocha el USB/adb se cae con ese volumen.  Limite 1
+		 * cada 10 s. */
+		static unsigned long ultimo_vuelco_timeout;
+		if (time_after(jiffies, ultimo_vuelco_timeout + msecs_to_jiffies(10000))) {
+			ultimo_vuelco_timeout = jiffies;
+			nvhost_debug_dump_locked(cdma_to_dev(cdma), ch->chid);
+		}
+	}
 
 	/* is this submit dependent with submits on other channels? */
 	if (cdma->timeout.allow_dependency && cdma_check_dependencies(cdma)) {

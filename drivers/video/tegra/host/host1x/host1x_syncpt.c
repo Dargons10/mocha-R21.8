@@ -88,7 +88,18 @@ static void t20_syncpt_cpu_incr(struct nvhost_syncpt *sp, u32 id)
 		dev_err(&syncpt_to_dev(sp)->dev->dev,
 			"Trying to increment syncpoint id %d beyond max\n",
 			id);
-		nvhost_debug_dump(syncpt_to_dev(sp));
+		/* mocha K-92b: este vuelco completo (todos los syncpoints y canales) se dispara
+		 * tambien cuando un incremento por CPU pasa del maximo, que es justo lo que hace
+		 * el rescate K-81 sobre varios jobs a la vez.  Medido el 2026-11-24: 1550 lineas
+		 * de kernel en 13 segundos, y el enlace USB/adb del mocha se cae con ese volumen.
+		 * Se acota a un vuelco cada 10 s; el dev_err de arriba sigue diciendo cual es. */
+		{
+			static unsigned long ultimo_vuelco_incr;
+			if (time_after(jiffies, ultimo_vuelco_incr + msecs_to_jiffies(10000))) {
+				ultimo_vuelco_incr = jiffies;
+				nvhost_debug_dump(syncpt_to_dev(sp));
+			}
+		}
 		return;
 	}
 	writel(bit_mask(id), dev->sync_aperture +
