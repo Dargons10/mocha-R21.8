@@ -63,8 +63,28 @@ static pid_t mocha_chlist_pid;
 static char mocha_chlist_comm[TASK_COMM_LEN];
 static unsigned long mocha_chlist_j;
 
+/*
+ * K-95 opt-in por linea de arranque (medido el 29-11-2026): al flashear el kernel con K-95 la
+ * tablet NO levanto (sin red ni adb TCP, /data intactos: el cuadro tipico de la carrera de
+ * arranque del allocator/SurfaceFlinger).  Puede ser la carrera de siempre, que es intermitente
+ * y ya la vimos en b71, pero no me parece serio dejar instrumentacion encendida por defecto en
+ * el camino del mutex donde ocurre el atasco: si algun dia el arranque falla, hay que poder
+ * descartar el diagnostico sin recompilar.  Por eso: APAGADO salvo 'mocha_k95=1' en el cmdline
+ * (mismo patron que mocha_k76b=, ya en el cmdline de este device).
+ */
+static bool mocha_k95_activo;
+
+static int __init mocha_k95_setup(char *s)
+{
+	mocha_k95_activo = (s && *s && *s != '0');
+	return 1;
+}
+__setup("mocha_k95=", mocha_k95_setup);
+
 static void mocha_chlist_mark(const char *tag)
 {
+	if (!mocha_k95_activo)
+		return;
 	mocha_chlist_tag = tag;
 	mocha_chlist_pid = current->pid;
 	memcpy(mocha_chlist_comm, current->comm, sizeof(mocha_chlist_comm));
@@ -73,7 +93,11 @@ static void mocha_chlist_mark(const char *tag)
 
 static void mocha_chlist_release(const char *tag)
 {
-	unsigned long hold_ms = jiffies_to_msecs(jiffies - mocha_chlist_j);
+	unsigned long hold_ms;
+
+	if (!mocha_k95_activo)
+		return;
+	hold_ms = jiffies_to_msecs(jiffies - mocha_chlist_j);
 
 	if (hold_ms > 500)
 		pr_warn("mocha K-95: %s[%d] solto chlist_mutex (rama %s) tras %lu ms\n",
@@ -83,6 +107,8 @@ static void mocha_chlist_release(const char *tag)
 
 static void mocha_chlist_espera(const char *rama, unsigned long espera_ms)
 {
+	if (!mocha_k95_activo)
+		return;
 	if (espera_ms <= 200)
 		return;
 	pr_warn("mocha K-95: %s[%d] (%s) espero %lu ms chlist_mutex; portador registrado: %s[%d] rama %s sujeto %lu ms\n",
