@@ -24,6 +24,7 @@
 #include "nvhost_job.h"
 #include "nvhost_hwctx.h"
 #include "nvhost_cdma.h"	/* mocha K-92: nvhost_cdma_mocha_vaciar() */
+
 #include "chip_support.h"
 
 #include <trace/events/nvhost.h>
@@ -41,6 +42,56 @@
 #include <linux/string.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
+
+/*
+ * mocha K-95 (2026-11-28): quien sujeta host->chlist_mutex, y cuanto.
+ *
+ * Medido en el arranque de b71 y en 20 volcados de /data/anr de sesiones anteriores: un hilo del
+ * android.hardware.graphics.allocator@2.0-service queda parado dentro de nvhost_getchannel(), o sea
+ * en mutex_lock(&host->chlist_mutex). Al no contestar su allocate() por HIDL, SurfaceFlinger se
+ * bloquea en GLESRenderEngine::create -> RenderEngineThreaded::getMaxTextureSize() dentro de
+ * SurfaceFlinger::init(), nunca registra el servicio "SurfaceFlinger" y el arranque no termina
+ * (system_server: "Blocked in handler on main thread", zygote relanzado).
+ *
+ * Esto no cambia el comportamiento: solo lleva la nota de quien tomo el mutex (rama y proceso) y
+ * avisa cuando alguien espera demasiado, para poder atribuir el portador. Sin sincronizar a
+ * proposito: es un unico registro de diagnostico; una carrera aqui solo puede dar un aviso
+ * ligeramente impreciso, nunca un fallo nuevo.
+ */
+static const char *mocha_chlist_tag;
+static pid_t mocha_chlist_pid;
+static char mocha_chlist_comm[TASK_COMM_LEN];
+static unsigned long mocha_chlist_j;
+
+static void mocha_chlist_mark(const char *tag)
+{
+	mocha_chlist_tag = tag;
+	mocha_chlist_pid = current->pid;
+	memcpy(mocha_chlist_comm, current->comm, sizeof(mocha_chlist_comm));
+	mocha_chlist_j = jiffies;
+}
+
+static void mocha_chlist_release(const char *tag)
+{
+	unsigned long hold_ms = jiffies_to_msecs(jiffies - mocha_chlist_j);
+
+	if (hold_ms > 500)
+		pr_warn("mocha K-95: %s[%d] solto chlist_mutex (rama %s) tras %lu ms\n",
+			current->comm, current->pid, tag, hold_ms);
+	mocha_chlist_tag = "liberado";
+}
+
+static void mocha_chlist_espera(const char *rama, unsigned long espera_ms)
+{
+	if (espera_ms <= 200)
+		return;
+	pr_warn("mocha K-95: %s[%d] (%s) espero %lu ms chlist_mutex; portador registrado: %s[%d] rama %s sujeto %lu ms\n",
+		current->comm, current->pid, rama, espera_ms,
+		mocha_chlist_comm, (int)mocha_chlist_pid,
+		mocha_chlist_tag ? mocha_chlist_tag : "(ninguno)",
+		jiffies_to_msecs(jiffies - mocha_chlist_j));
+}
+
 
 /* mocha K-76b: el envoltorio publico llama al cuerpo interno con el marcador de reintento. */
 static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
@@ -80,18 +131,19 @@ int nvhost_alloc_channels(struct nvhost_master *host)
 	}
 
 	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_mark("channel_list_init");
 	for (i = 0; i < max_channels; i++) {
 		ch = nvhost_alloc_channel_internal(i, max_channels);
 		if (!ch) {
 			dev_err(&host->dev->dev, "failed to alloc channels\n");
-			mutex_unlock(&host->chlist_mutex);
+			mocha_chlist_release("channel_list_init");
 			return -ENOMEM;
 		}
 		host->chlist[i] = ch;
 		ch->dev = NULL;
 		ch->chid = NVHOST_INVALID_CHANNEL;
 	}
-	mutex_unlock(&host->chlist_mutex);
+	mocha_chlist_release("channel_list_init");
 
 	return 0;
 }
@@ -496,6 +548,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 	host = nvhost_get_host(pdata->pdev);
 
 	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_mark("channel_map");
 	max_channels = host->info.nb_channels;
 
 	/* Check if already channel(s) assigned for device */
@@ -558,14 +611,14 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 				nvhost_cdma_mocha_vaciar(reutilizable, "reutilizar K-91");
 				reutilizable->refcount++;
 				*channel = reutilizable;
-				mutex_unlock(&host->chlist_mutex);
+				mocha_chlist_release("channel_map");
 				dev_info(&pdata->pdev->dev,
 					"mocha K-91: %s canal exclusivo chid %d REUTILIZADO (cur_ctx NULL, refcount %d); el cliente no se queda sin canal\n",
 					dev_name(&pdata->pdev->dev), reutilizable->chid,
 					reutilizable->refcount);
 				return 0;
 			}
-			mutex_unlock(&host->chlist_mutex);
+			mocha_chlist_release("channel_map");
 
 			/* mocha K-76b: si el dueno del canal esta muerto, se rescata y se reintenta. */
 			if (huerfano && mocha_k76b && !ya_rescatado && mocha_k76b_permitido()) {
@@ -588,7 +641,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 		ch = nvhost_check_channel(pdata);
 		if (ch)
 			ch->refcount++;
-		mutex_unlock(&host->chlist_mutex);
+		mocha_chlist_release("channel_map");
 		*channel = ch;
 		return 0;
 	}
@@ -604,7 +657,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 		if (index >= max_channels) {
 			pr_err("All host1x channels are mapped, BITMAP: %lu\n",
 					host->allocated_channels);
-			mutex_unlock(&host->chlist_mutex);
+			mocha_chlist_release("channel_map");
 			return -ENOMEM;
 		}
 	}
@@ -613,7 +666,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 	ch = host->chlist[index];
 	if (!ch || (ch->chid != NVHOST_INVALID_CHANNEL)) {
 		dev_err(&host->dev->dev, "%s: wrong channel map\n", __func__);
-		mutex_unlock(&host->chlist_mutex);
+		mocha_chlist_release("channel_map");
 		return -EINVAL;
 	}
 
@@ -629,7 +682,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 	if (err) {
 		dev_err(&ch->dev->dev, "%s: channel init failed\n", __func__);
 		nvhost_channel_unmap_locked(ch);
-		mutex_unlock(&host->chlist_mutex);
+		mocha_chlist_release("channel_map");
 		return err;
 	}
 
@@ -644,7 +697,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 		if (err) {
 			dev_err(&ch->dev->dev, "device init failed\n");
 			nvhost_channel_unmap_locked(ch);
-			mutex_unlock(&host->chlist_mutex);
+			mocha_chlist_release("channel_map");
 			return err;
 		}
 	}
@@ -654,7 +707,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 		nvhost_module_disable_poweroff(pdata->pdev);
 
 	dev_dbg(&ch->dev->dev, "channel %d mapped\n", ch->chid);
-	mutex_unlock(&host->chlist_mutex);
+	mocha_chlist_release("channel_map");
 
 	*channel = ch;
 	return 0;
@@ -729,9 +782,12 @@ void nvhost_getchannel(struct nvhost_channel *ch)
 	struct nvhost_device_data *pdata = platform_get_drvdata(ch->dev);
 	struct nvhost_master *host = nvhost_get_host(pdata->pdev);
 
+	unsigned long t0 = jiffies;	/* mocha K-95: medir la espera */
 	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_espera("getchannel", jiffies_to_msecs(jiffies - t0));
+	mocha_chlist_mark("getchannel");
 	ch->refcount++;
-	mutex_unlock(&host->chlist_mutex);
+	mocha_chlist_release("getchannel");
 }
 
 void nvhost_putchannel(struct nvhost_channel *ch, int cnt)
@@ -755,6 +811,7 @@ void nvhost_putchannel(struct nvhost_channel *ch, int cnt)
 	host = nvhost_get_host(pdata->pdev);
 
 	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_mark("putchannel");
 	ch->refcount -= cnt;
 
 	/* WARN on negative reference, with zero reference unmap channel*/
@@ -768,7 +825,7 @@ void nvhost_putchannel(struct nvhost_channel *ch, int cnt)
 		ch->refcount = 0;
 		nvhost_channel_unmap_locked(ch);
 	}
-	mutex_unlock(&host->chlist_mutex);
+	mocha_chlist_release("putchannel");
 }
 
 int nvhost_channel_suspend(struct nvhost_channel *ch)
