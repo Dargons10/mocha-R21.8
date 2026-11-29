@@ -38,7 +38,10 @@
 				ti,watchdog-timeout = <0>;
 				rtc-alarm-time = <3600>;
 				ti,auto-recharge-time = <60>;
-				ti,input-voltage-limit-millivolt = <4300>;
+				/* mocha K-99: con 4300 mV un puerto de PC (500 mA) hunde VBUS y el chip
+				 * entra en DPM en bucle: tormenta de IRQ y "sin entrada".  4000 mV sigue
+				 * dentro de especificacion (minimo 3880) y deja cargar del PC. */
+				ti,input-voltage-limit-millivolt = <4000>;
 				ti,fast-charge-current-limit-milliamp = <2500>;
 				ti,pre-charge-current-limit-milliamp = <256>;
 				ti,charge-term-current-limit-milliamp = <400>;

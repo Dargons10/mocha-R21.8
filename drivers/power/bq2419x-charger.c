@@ -741,7 +741,9 @@ static irqreturn_t bq2419x_irq(int irq, void *data)
 		return ret;
 	}
 
-	dev_info(bq2419x->dev, "%s() Irq %d fault 0x%02x\n",
+	/* mocha K-99: esta pareja de lineas salia ~19 veces por segundo con el cable
+	 * del PC puesto (DPM rebotando); anegaba el log del arranque y gastaba I2C. */
+	dev_info_ratelimited(bq2419x->dev, "%s() Irq %d fault 0x%02x\n",
 		__func__, irq, val);
 
 	if (val & BQ2419x_FAULT_BOOST_FAULT)
@@ -794,7 +796,7 @@ static irqreturn_t bq2419x_irq(int irq, void *data)
 		return ret;
 	}
 
-	dev_info(bq2419x->dev, "%s() Irq %d status 0x%02x\n",
+	dev_info_ratelimited(bq2419x->dev, "%s() Irq %d status 0x%02x\n",
 		__func__, irq, val);
 
 	if ((val & BQ2419x_CHRG_STATE_MASK) == BQ2419x_CHRG_STATE_CHARGE_DONE) {
