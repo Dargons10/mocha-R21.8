@@ -119,6 +119,28 @@ static void mocha_chlist_espera(const char *rama, unsigned long espera_ms)
 }
 
 
+/*
+ * mocha K-95b (29-11-2026): medir la espera TAMBIEN en las otras ramas.
+ *
+ * Medido en el arranque que no termino (boot_log.txt del intento de las 17:48 con el kernel
+ * K-95): el volcado 'SysRq : Show Blocked State' tenia CUATRO tareas en D clavadas en
+ *   mutex_lock+0x50 <- nvhost_channel_map_interno+0x64 <- __nvhost_channelopen+0x38 <- chrdev_open
+ * ('android.hardwar' pid 243 y 246 = android.hardware.graphics.allocator@2.0-service,
+ *  'surfaceflinger' pid 369, 'android.hardwar' pid 374), y el K-95 NO avisó porque la espera
+ * se midia SOLO en nvhost_getchannel.  Ademas el portador del mutex no aparecia en el volcado:
+ * 'Show Blocked State' en 3.10 solo lista tareas en estado D, y quien sujeta el mutex esta en
+ * S (por ejemplo en una espera de syncpoint, wait_event_interruptible_timeout) -> invisible.
+ * Sin el aviso del que espera, no hay forma de saber quien lo sujetaba.  Por eso se instrumenta
+ * la toma del mutex en las cuatro ramas, no solo en getchannel.
+ */
+static void mocha_chlist_lock(struct nvhost_master *host, const char *rama)
+{
+	unsigned long t0 = jiffies;
+
+	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_espera(rama, jiffies_to_msecs(jiffies - t0));
+}
+
 /* mocha K-76b: el envoltorio publico llama al cuerpo interno con el marcador de reintento. */
 static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 			struct nvhost_channel **channel, int ya_rescatado);
@@ -156,7 +178,7 @@ int nvhost_alloc_channels(struct nvhost_master *host)
 		return err;
 	}
 
-	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_lock(host, "channel_list_init");
 	mocha_chlist_mark("channel_list_init");
 	for (i = 0; i < max_channels; i++) {
 		ch = nvhost_alloc_channel_internal(i, max_channels);
@@ -573,7 +595,7 @@ static int nvhost_channel_map_interno(struct nvhost_device_data *pdata,
 
 	host = nvhost_get_host(pdata->pdev);
 
-	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_lock(host, "channel_map");
 	mocha_chlist_mark("channel_map");
 	max_channels = host->info.nb_channels;
 
@@ -808,9 +830,7 @@ void nvhost_getchannel(struct nvhost_channel *ch)
 	struct nvhost_device_data *pdata = platform_get_drvdata(ch->dev);
 	struct nvhost_master *host = nvhost_get_host(pdata->pdev);
 
-	unsigned long t0 = jiffies;	/* mocha K-95: medir la espera */
-	mutex_lock(&host->chlist_mutex);
-	mocha_chlist_espera("getchannel", jiffies_to_msecs(jiffies - t0));
+	mocha_chlist_lock(host, "getchannel");
 	mocha_chlist_mark("getchannel");
 	ch->refcount++;
 	mocha_chlist_release("getchannel");
@@ -836,7 +856,7 @@ void nvhost_putchannel(struct nvhost_channel *ch, int cnt)
 	pdata = platform_get_drvdata(ch->dev);
 	host = nvhost_get_host(pdata->pdev);
 
-	mutex_lock(&host->chlist_mutex);
+	mocha_chlist_lock(host, "putchannel");
 	mocha_chlist_mark("putchannel");
 	ch->refcount -= cnt;
 
