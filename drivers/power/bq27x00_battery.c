@@ -363,6 +363,8 @@ struct bq27x00_device_info {
 	 * bq27x00_pick_published_model). */
 	int pub_model;
 	int pub_soc;
+	/* mocha K-98: capacidad plena que publicamos (aprendida o del gauge). */
+	int pub_fcc;
 
 	/* Gauge latcheado tras un corte brusco de tension: ver
 	 * bq27x00_heal_latched_gauge. */
@@ -1206,6 +1208,80 @@ static int bq27x00_voltage_soc_cap(struct bq27x00_device_info *di)
  * triple (SOC, mAh ahora, mAh lleno) para que CAPACITY, CHARGE_NOW y CHARGE_FULL
  * no se contradigan entre si.
  */
+/*
+ * mocha K-98 (30-11-2026): una sola capacidad plena, coherente.
+ *
+ * Medido hoy en esta tablet: el SOC (reg 0x20) y el contador de coulombs del bloque 0x61
+ * (q_passed, lo que lee CHARGE_COUNTER) SI se parecen entre si: del 100 % al 87 % salieron
+ * 148 mAh, o sea 1.138 mAh reales de 6.500 de diseno (17 % de la capacidad de proyecto: la
+ * celda esta agotada, y eso es lo que explica el "100 % en 15 minutos" y el apagon detras del
+ * bootanimation, que hunde la tension bajo el pico de consumo del arranque).
+ *
+ * En cambio las capacidades que declaran los registros de capacidad estan podridas: RM/FCC han
+ * dado 131, 187 y 191 mAh y TRUEFCC 1075 hoy frente a 5673 en una sesion anterior.  Como
+ * ademas publicamos el maximo del modelo "gauge" y del modelo "true" --los dos se van de
+ * diseno-- , el charge_full que ve el framework ha saltado de 131 a 947 mAh en el mismo dia:
+ * siete veces.  Con eso la autonomia prevista, los avisos de bateria baja y el apagado por
+ * nivel van a su bola.
+ *
+ * Regla: aprender la capacidad mirando coulombes contra SOC.  La descarga hace subir q_passed
+ * y bajar el SOC; la carga al reves (si el bloque no se mueve al cargar, en ese tramo no
+ * aprendemos y ya esta).  Con diferencias pequenas no se aprende, porque el ruido del ADC come
+ * mas que la senal.  Se suaviza con un filtro y se capa al diseno.
+ */
+static int mocha_fcc_learn = 1;
+module_param(mocha_fcc_learn, int, 0644);
+MODULE_PARM_DESC(mocha_fcc_learn, "aprender la capacidad plena con el contador de coulombs (mocha K-98)");
+
+static int mocha_cc_prev;
+static int mocha_cc_prev_valid;
+static int mocha_soc_prev;
+static int mocha_fcc_est;
+
+static int mocha_qpassed_mah(struct bq27x00_device_info *di)
+{
+	union power_supply_propval v;
+	int val;
+
+	bq27x00_battery_qpassed(di, &v);
+	val = v.intval;
+	if (val > 32767)
+		val -= 65536;	/* el registro es con signo de 16 bits */
+	return val;
+}
+
+static void mocha_aprende_fcc(struct bq27x00_device_info *di, int soc)
+{
+	int cc, d_cc, d_soc, est;
+
+	if (!mocha_fcc_learn || soc < 0)
+		return;
+
+	cc = mocha_qpassed_mah(di);
+	if (mocha_cc_prev_valid) {
+		d_cc = cc - mocha_cc_prev;
+		d_soc = soc - mocha_soc_prev;
+		if (abs(d_soc) >= 3 && abs(d_cc) >= 5 && abs(d_cc) < 2500 &&
+		    ((d_cc > 0 && d_soc < 0) || (d_cc < 0 && d_soc > 0))) {
+			est = (int)((long)abs(d_cc) * 100 / abs(d_soc));
+			if (di->charge_design_full > 0 && est > di->charge_design_full)
+				est = di->charge_design_full;
+			if (est < 100)
+				est = 100;
+			if (mocha_fcc_est <= 0)
+				mocha_fcc_est = est;
+			else
+				mocha_fcc_est = (3 * mocha_fcc_est + est) / 4;
+			dev_info_ratelimited(di->dev,
+				"mocha K-98: %+d mAh por %+d%% -> capacidad aprendida %d mAh (diseno %d)\n",
+				d_cc, d_soc, mocha_fcc_est, di->charge_design_full);
+		}
+	}
+	mocha_cc_prev = cc;
+	mocha_cc_prev_valid = 1;
+	mocha_soc_prev = soc;
+}
+
 static void bq27x00_pick_published_model(struct bq27x00_device_info *di)
 {
 	int gauge_soc = -1;
@@ -1290,6 +1366,18 @@ static void bq27x00_pick_published_model(struct bq27x00_device_info *di)
 			di->cache.true_soc, di->cache.true_cap, di->cache.true_fcc,
 			true_soc, di->pub_soc,
 			di->pub_model ? "true" : "gauge", di->cache.flags);
+
+	/* mocha K-98: aprender con lo que vamos a publicar, no con lo que dice el gauge. */
+	mocha_aprende_fcc(di, di->pub_soc);
+
+	/* mocha K-98: una unica capacidad para SOC, charge_now y charge_full. */
+	di->pub_fcc = di->cache.full_charge_cap;
+	if (di->cache.true_fcc > di->pub_fcc)
+		di->pub_fcc = di->cache.true_fcc;
+	/* Mientras no hay aprendizaje, seguir con lo de antes: publicar 0 seria peor. */
+	if (di->charge_design_full > 0 && mocha_fcc_est > 0 &&
+	    (di->pub_fcc <= 0 || di->pub_fcc * 4 < di->charge_design_full))
+		di->pub_fcc = mocha_fcc_est;
 
 	cap = bq27x00_voltage_soc_cap(di);
 	if (cap < di->pub_soc) {
@@ -1387,14 +1475,10 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		bq27x00_pick_published_model(di);
-		/* mAh coherentes con el % que publicamos: si el nivel esta capado por tension,
-		 * charge_now tiene que decir lo mismo; si no, BatteryStats calcula autonomia con
-		 * una cifra y la UI pinta otra (y el framework de energia se equivoca al predecir). */
-		if (di->pub_soc >= 0 && (di->pub_model ? di->cache.true_fcc
-						 : di->cache.full_charge_cap) > 0)
-			val->intval = 1000 * di->pub_soc *
-				(di->pub_model ? di->cache.true_fcc
-				 : di->cache.full_charge_cap) / 100;
+		/* mAh coherentes con el % publicado y con la unica capacidad (K-98): si no,
+		 * BatteryStats calcula autonomia con una cifra y la UI pinta otra. */
+		if (di->pub_soc >= 0 && di->pub_fcc > 0)
+			val->intval = 1000 * di->pub_soc * di->pub_fcc / 100;
 		else
 			val->intval = 1000 * (di->pub_model ?
 					di->cache.true_cap : di->cache.remain_cap);
@@ -1402,8 +1486,9 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		bq27x00_pick_published_model(di);
-		ret = bq27x00_simple_value(1000 * (di->pub_model ?
-				di->cache.true_fcc : di->cache.full_charge_cap), val);
+		ret = bq27x00_simple_value(1000 * (di->pub_fcc > 0 ? di->pub_fcc :
+				(di->pub_model ? di->cache.true_fcc
+				 : di->cache.full_charge_cap)), val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		ret = bq27x00_simple_value(di->charge_design_full, val);
