@@ -284,6 +284,28 @@ void ahb_gizmo_writel(unsigned long val, void __iomem *reg)
 	spin_unlock_irqrestore(&ahb_lock, flags);
 }
 
+/* mocha K-104 (30-11-2026): 'reboot' se comporta como apagado.
+ *
+ * Aqui abajo, para un reboot normal (cmd vacia) el kernel llama a pm_power_reset() si hay
+ * drivers/power/reset que lo hayan registrado.  En esta placa lo registra palmas-poweroff
+ * (drivers/power/reset/palmas-poweroff.c: '.power_reset = palmas_power_reset' a traves de
+ * drivers/power/reset/system-pmic.c), y ese 'power_reset' del PMIC acaba en un power-down, de
+ * modo que 'reboot' deja la tablet con la pantalla negra y hay que volver a dar al boton de
+ * encendido: no es un reinicio, es un apagado.
+ *
+ * Para el reboot normal usamos el reset por PMC (la rama que se usa cuando cmd pide
+ * recovery/bootloader, que es la que de verdad reinicia la placa).  Se puede volver al
+ * comportamiento anterior con 'mocha_pmreset=1' en la linea de mando.
+ */
+static bool mocha_pmreset;
+
+static int __init mocha_pmreset_setup(char *s)
+{
+	mocha_pmreset = (s && *s && *s != '0');
+	return 1;
+}
+__setup("mocha_pmreset=", mocha_pmreset_setup);
+
 void tegra_assert_system_reset(char mode, const char *cmd)
 {
 	void __iomem *reset = IO_ADDRESS(TEGRA_PMC_BASE + 0);
@@ -314,9 +336,12 @@ void tegra_assert_system_reset(char mode, const char *cmd)
 		reg &= ~(BOOTLOADER_MODE | RECOVERY_MODE | FORCED_RECOVERY_MODE);
 	}
 	writel_relaxed(reg, reset + PMC_SCRATCH0);
-	if ((!cmd || empty_command) && pm_power_reset) {
+	if ((!cmd || empty_command) && pm_power_reset && mocha_pmreset) {
+		pr_info("mocha K-104: reboot por power_reset del PMIC (pedido con mocha_pmreset=1)\n");
 		pm_power_reset();
 	} else {
+		pr_info("mocha K-104: reboot con reset de PMC (SCRATCH0=%08x, pm_power_reset=%pF)\n",
+			reg, pm_power_reset);
 		reg = readl_relaxed(reset);
 		reg |= 0x10;
 		writel_relaxed(reg, reset);
