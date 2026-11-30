@@ -1538,6 +1538,62 @@ static bool mocha_pmu_ve_bus(void)
 	return extcon_get_cable_state_(mocha_edev_pmu, EXTCON_USB) == 1;
 }
 
+/* mocha K-103b (30-11-2026): ademas de corregir la clasificacion, hace falta INICIAR la
+ * sesion de VBUS.  Repetida la prueba con el cable del PC, el udc no dejo NI UNA clasificacion:
+ * el dmesg solo dijo 'USB cable/charger disconnected' y el extcon quedo en todo-cero, o sea
+ * tegra_vbus_session() nunca llego a correr y connect_type se quedo en NONE.  Como el PMIC si
+ * ve el bus (palmas-extcon EXTCON_USB=1, USB-Host=0), le pedimos nosotros la sesion.
+ * El aviso del extcon se dispara con edev->lock en spinlock (drivers/extcon/extcon-class.c),
+ * asi que el notificador solo encola un trabajo diferido: ahi si podemos dormir/mutexas.
+ */
+static struct tegra_udc *mocha_udc;
+static struct delayed_work mocha_vbus_work;
+static struct notifier_block mocha_pmu_nb;
+static int mocha_vbus_intentos;
+
+static int tegra_vbus_session(struct usb_gadget *gadget, int is_active);
+static int mocha_pmu_notify(struct notifier_block *nb, unsigned long old_state, void *data);
+
+static void mocha_vbus_work_fn(struct work_struct *w)
+{
+	struct tegra_udc *udc = mocha_udc;
+	int pmu;
+
+	if (udc == NULL)
+		return;
+	if (mocha_edev_pmu == NULL)
+		mocha_edev_pmu = extcon_get_extcon_dev("palmas-extcon");
+	if (mocha_edev_pmu == NULL) {
+		/* el palmas-extcon puede sondearse despues que el udc: reintentar */
+		if (++mocha_vbus_intentos < 40)
+			schedule_delayed_work(&mocha_vbus_work, msecs_to_jiffies(3000));
+		return;
+	}
+	if (mocha_pmu_nb.notifier_call == NULL) {
+		mocha_pmu_nb.notifier_call = mocha_pmu_notify;
+		extcon_register_notifier(mocha_edev_pmu, &mocha_pmu_nb);
+	}
+	pmu = extcon_get_cable_state_(mocha_edev_pmu, EXTCON_USB);
+	if (pmu < 0)
+		return;
+	if (pmu == 1 && !udc->vbus_active) {
+		dev_info(&udc->pdev->dev,
+			"mocha K-103b: el PMIC ve bus y el controlador esta parado; iniciando sesion de VBUS\n");
+		tegra_vbus_session(&udc->gadget, 1);
+	} else if (pmu == 0 && udc->vbus_active) {
+		dev_info(&udc->pdev->dev,
+			"mocha K-103b: el PMIC quita el bus; cerrando sesion de VBUS\n");
+		tegra_vbus_session(&udc->gadget, 0);
+	}
+}
+
+static int mocha_pmu_notify(struct notifier_block *nb, unsigned long old_state, void *data)
+{
+	/* con edev->lock en spinlock: nada de dormir aqui */
+	schedule_delayed_work(&mocha_vbus_work, msecs_to_jiffies(200));
+	return NOTIFY_OK;
+}
+
 static int tegra_detect_cable_type(struct tegra_udc *udc)
 {
 	if (!udc->charging_supported) {
@@ -3032,6 +3088,13 @@ static int __init tegra_udc_probe(struct platform_device *pdev)
 #endif
 
 	/* External connector */
+	/* mocha K-103b: encomendar el puente de VBUS del PMIC (palmas-extcon puede ir
+	 * despues que el udc en el orden de arranque, por eso el trabajo se re-intenta). */
+	INIT_DELAYED_WORK(&mocha_vbus_work, mocha_vbus_work_fn);
+	mocha_udc = udc;
+	if (mocha_sdp_forzado)
+		schedule_delayed_work(&mocha_vbus_work, msecs_to_jiffies(1500));
+
 	udc->edev = kzalloc(sizeof(struct extcon_dev), GFP_KERNEL);
 	if (!udc->edev) {
 		dev_err(&pdev->dev, "failed to allocate memory for extcon\n");
