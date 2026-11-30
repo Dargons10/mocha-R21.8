@@ -1499,6 +1499,45 @@ static int tegra_usb_set_charging_current(struct tegra_udc *udc)
 	return ret;
 }
 
+/* mocha K-103 (30-11-2026): el puerto del PC se clasifica como cargador no estandar.
+ *
+ * Medido en el mocha (placa E1780) con el cable del PC puesto:
+ *   tegra-udc tegra-udc.0: connected to non-standard charger
+ * y el extcon del udc se queda sin NINGUN cable (no hay nombre para non-standard), con
+ * /sys/class/udc/tegra-udc.0/state = not attached.  tegra_vbus_session() solo arranca el
+ * controlador si connect_type es SDP, CDP o DCP_MAXIM, asi que el gadget no enumera: no hay
+ * adb por USB, y el consumidor 'usb_bat_chg' del DT no despierta, que es por lo que la tablet
+ * no carga por USB de PC aunque el bq2419x si ve la entrada (limite de 500 mA).
+ *
+ * arch/arm/mach-tegra/board-mocha.c reconoce la placa E1780 (linea 479), pero el switch
+ * interior configura support_pmu_vbus / vbus_extcon_dev_name solo para E1733, E1736, E1769,
+ * E1735, E1936 y P1761; en E1780 cae sin configurar nada y la deteccion queda solo en el PHY.
+ *
+ * Regla: si el PHY no reconoce el tipo (non-standard) pero el PMIC (palmas-extcon) dice que
+ * hay bus (EXTCON_USB=1), tratar el puerto como SDP.  Con un cargador de pared el PHY
+ * responde QC2/DCP, asi que ahi la regla no entra.  Si algun cargador raro cayera aqui, el
+ * peor caso es intentar enumerar contra el cargador y pedir 500 mA, que es seguro.
+ * Se desactiva con 'mocha_nosdp=1' en la linea de mando.
+ */
+static bool mocha_sdp_forzado = true;
+static struct extcon_dev *mocha_edev_pmu;
+
+static int __init mocha_nosdp_setup(char *s)
+{
+	mocha_sdp_forzado = !(s && *s && *s != '0');
+	return 1;
+}
+__setup("mocha_nosdp=", mocha_nosdp_setup);
+
+static bool mocha_pmu_ve_bus(void)
+{
+	if (mocha_edev_pmu == NULL)
+		mocha_edev_pmu = extcon_get_extcon_dev("palmas-extcon");
+	if (mocha_edev_pmu == NULL)
+		return false;
+	return extcon_get_cable_state_(mocha_edev_pmu, EXTCON_USB) == 1;
+}
+
 static int tegra_detect_cable_type(struct tegra_udc *udc)
 {
 	if (!udc->charging_supported) {
@@ -1600,6 +1639,15 @@ static int tegra_vbus_session(struct usb_gadget *gadget, int is_active)
 		udc->ep0_dir = 0;
 		udc->vbus_active = 1;
 		tegra_detect_cable_type(udc);
+		/* mocha K-103: ver el comentario de mocha_pmu_ve_bus() */
+		if (mocha_sdp_forzado &&
+		    udc->connect_type == CONNECT_TYPE_NON_STANDARD_CHARGER &&
+		    mocha_pmu_ve_bus()) {
+			dev_info(&udc->pdev->dev,
+				"mocha K-103: el PHY vio un cargador no estandar pero el PMIC dice que hay bus; tomando el puerto como SDP\n");
+			tegra_udc_set_charger_type(udc, CONNECT_TYPE_SDP);
+			tegra_usb_set_charging_current(udc);
+		}
 		/* start the controller if USB host detected */
 		if ((udc->connect_type == CONNECT_TYPE_SDP) ||
 		    (udc->connect_type == CONNECT_TYPE_CDP) ||
