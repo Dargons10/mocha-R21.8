@@ -1385,14 +1385,14 @@ static void bq27x00_pick_published_model(struct bq27x00_device_info *di)
 	/* mocha K-98: aprender con lo que vamos a publicar, no con lo que dice el gauge. */
 	mocha_aprende_fcc(di, di->pub_soc);
 
-	/* mocha K-98: una unica capacidad para SOC, charge_now y charge_full. */
-	di->pub_fcc = di->cache.full_charge_cap;
-	if (di->cache.true_fcc > di->pub_fcc)
-		di->pub_fcc = di->cache.true_fcc;
-	/* Mientras no hay aprendizaje, seguir con lo de antes: publicar 0 seria peor. */
-	if (di->charge_design_full > 0 && mocha_fcc_est > 0 &&
-	    (di->pub_fcc <= 0 || di->pub_fcc * 4 < di->charge_design_full))
-		di->pub_fcc = mocha_fcc_est;
+	/* mocha K-98c (30-11-2026): la capacidad publicada es SOLO la aprendida con los
+	 * coulombes.  El maximo entre FCC y TRUEFCC era la loteria: para la misma celda se han
+	 * visto 131, 187, 191, 947, 1158, 3635 y 3848 mAh en arranques distintos, y medir 148
+	 * mAh por 13 puntos de SOC (o el 54 % -> 20 % en 27 min con ~600 mA) solo casa con
+	 * ~1140 mAh.  Publicar cualquiera de esas cifras da autonomias falsas y avisos de
+	 * bateria baja en el momento equivocado, asi que mientras no hay aprendizaje decimos
+	 * que no lo sabemos (-ENODATA) y la framework se guia por el porcentaje. */
+	di->pub_fcc = mocha_fcc_est;
 
 	cap = bq27x00_voltage_soc_cap(di);
 	if (cap < di->pub_soc) {
@@ -1492,9 +1492,8 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		bq27x00_pick_published_model(di);
 		/* mAh coherentes con el % publicado y con la unica capacidad (K-98): si no,
 		 * BatteryStats calcula autonomia con una cifra y la UI pinta otra. */
-		if (di->pub_fcc <= 0 && !mocha_cap_plausible(di, di->cache.full_charge_cap) &&
-		    !mocha_cap_plausible(di, di->cache.true_fcc))
-			return -ENODATA;	/* K-98b: sin capacidad creible, no inventamos mAh */
+		if (di->pub_fcc <= 0)
+			return -ENODATA;	/* K-98c: sin capacidad aprendida, no inventamos mAh */
 		if (di->pub_soc >= 0 && di->pub_fcc > 0)
 			val->intval = 1000 * di->pub_soc * di->pub_fcc / 100;
 		else
@@ -1509,10 +1508,14 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		 * con solo CAPACITY (asi trabajan muchos dispositivos viejos); lo que no
 		 * puede pasar es que la autonomia pronosticada cambie 20 veces de un
 		 * arranque a otro. */
-		if (di->pub_fcc <= 0 && !mocha_cap_plausible(di, di->cache.full_charge_cap) &&
-		    !mocha_cap_plausible(di, di->cache.true_fcc)) {
+		/* K-98c (30-11-2026): la banda de plausibilidad no sirve para decidir, porque
+		 * las cifras malas del gauge tambien caen dentro: con 3848 mAh publicados para
+		 * una celda de ~1140 mAh el filtro pasa (es el 59 % del diseno).  Lo unico que
+		 * ha cuadrado con la realidad es lo que se ha medido con los coulombes, asi que
+		 * sin aprendizaje no hay CHARGE_FULL. */
+		if (di->pub_fcc <= 0) {
 			dev_info_ratelimited(di->dev,
-				"mocha K-98b: FCC=%d TRUEFCC=%d mAh no son creibles para %d mAh de diseno: CHARGE_FULL se reporta como no disponible\n",
+				"mocha K-98c: aun no hay capacidad aprendida por coulombes (FCC=%d TRUEFCC=%d mAh); CHARGE_FULL se reporta como no disponible\n",
 				di->cache.full_charge_cap, di->cache.true_fcc,
 				di->charge_design_full);
 			return -ENODATA;
