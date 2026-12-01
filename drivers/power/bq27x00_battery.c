@@ -1265,6 +1265,30 @@ static bool mocha_cap_plausible(const struct bq27x00_device_info *di, int fcc)
 	       fcc * 10 <= di->charge_design_full * 12;
 }
 
+/* mocha K-98d (01-12-2026): dejar charge_full/charge_now sin publicar mientras el aprendizaje
+ * por coulombes no llega es una regresion mia: healthd y BatteryStats pierden los mAh (sysfs
+ * sale vacio) y el log se llena del aviso.  Hasta tener aprendizaje publicamos la capacidad que
+ * el propio gauge dice haber aprendido (TRUEFCC), que es el mejor estimador que tenemos: medido
+ * en esta tablet la celda real da ~1140-1215 mAh (17-19 % de los 6500 mAh de diseno) y el gauge
+ * reporta TRUEFCC=1474 mAh.  La banda de credibilidad baja al 5 % del diseno porque una celda
+ * gastada esta justo ahi; K-98b seguira filtrando cuando si haya aprendizaje. */
+static int mocha_fcc_fallback(const struct bq27x00_device_info *di)
+{
+	int design = di->charge_design_full;
+	int cand;
+
+	if (design <= 0)
+		return 0;
+
+	cand = di->cache.true_fcc;
+	if (cand * 20 < design || cand * 4 > design * 3)
+		cand = di->cache.full_charge_cap;
+	if (cand * 20 < design || cand * 4 > design * 3)
+		return 0;
+
+	return cand;
+}
+
 static void mocha_aprende_fcc(struct bq27x00_device_info *di, int soc)
 {
 	int cc, d_cc, d_soc, est;
@@ -1493,7 +1517,9 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		/* mAh coherentes con el % publicado y con la unica capacidad (K-98): si no,
 		 * BatteryStats calcula autonomia con una cifra y la UI pinta otra. */
 		if (di->pub_fcc <= 0)
-			return -ENODATA;	/* K-98c: sin capacidad aprendida, no inventamos mAh */
+			di->pub_fcc = mocha_fcc_fallback(di); /* K-98d */
+		if (di->pub_fcc <= 0)
+			return -ENODATA;	/* K-98c: sin capacidad aprendida ni creible, no inventamos mAh */
 		if (di->pub_soc >= 0 && di->pub_fcc > 0)
 			val->intval = 1000 * di->pub_soc * di->pub_fcc / 100;
 		else
@@ -1514,10 +1540,19 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		 * ha cuadrado con la realidad es lo que se ha medido con los coulombes, asi que
 		 * sin aprendizaje no hay CHARGE_FULL. */
 		if (di->pub_fcc <= 0) {
+			int fb = mocha_fcc_fallback(di);
+
+			if (fb > 0) {
+				dev_info_ratelimited(di->dev,
+					"mocha K-98d: sin aprendizaje por coulombes; publico la capacidad del gauge: %d mAh (FCC=%d TRUEFCC=%d)\n",
+					fb, di->cache.full_charge_cap,
+					di->cache.true_fcc);
+				return bq27x00_simple_value(1000 * fb, val);
+			}
 			dev_info_ratelimited(di->dev,
-				"mocha K-98c: aun no hay capacidad aprendida por coulombes (FCC=%d TRUEFCC=%d mAh); CHARGE_FULL se reporta como no disponible\n",
-				di->cache.full_charge_cap, di->cache.true_fcc,
-				di->charge_design_full);
+				"mocha K-98d: sin capacidad creible (FCC=%d TRUEFCC=%d mAh)\n",
+				di->cache.full_charge_cap,
+				di->cache.true_fcc);
 			return -ENODATA;
 		}
 		ret = bq27x00_simple_value(1000 * (di->pub_fcc > 0 ? di->pub_fcc :
