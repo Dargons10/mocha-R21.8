@@ -17,6 +17,11 @@
 #include <linux/stddef.h>
 #include <linux/mm.h>
 #include <linux/swap.h>
+#if IS_ENABLED(CONFIG_TEGRA_NVMAP)
+/* [mocha A13 2026-12-02] solo para el termino del pool de nvmap de si_mem_available();
+ * mejor no arrastrar una cabecera vendor al MM central sin condicion. */
+#include <linux/nvmap.h>
+#endif
 #include <linux/interrupt.h>
 #include <linux/pagemap.h>
 #include <linux/jiffies.h>
@@ -2993,6 +2998,26 @@ long si_mem_available(void)
 	 */
 	available += global_page_state(NR_SLAB_RECLAIMABLE) -
 		     min(global_page_state(NR_SLAB_RECLAIMABLE) / 2, wmark_low);
+
+	/*
+	 * [mocha 2026-12-01] Pages cached in the Tegra nvmap page pool are
+	 * reclaimable on demand through the pool's shrinker, so count them as
+	 * available. Without this the pool hid up to ~250MB of an idle 2GB
+	 * device from MemAvailable, making every memory gauge (DevCheck,
+	 * ActivityManager) over-report usage by that amount.
+	 *
+	 * [mocha A13 2026-12-02] taken from 380583067/mocha-R21.8, commits
+	 * c5c48e099fd91e060dc72efccb98ddaa7ff0f765 (si_mem_available / MemAvailable)
+	 * and 2a834b61e24eb30e6722ac197a7b493900d9ab31 (this term); verified to
+	 * apply and link on our tree (nvmap here lives in
+	 * drivers/video/tegra/nvmap/nvmap_pp.c, and CONFIG_NVMAP_PAGE_POOLS=y so the
+	 * real function is linked, not the inline stub).  No double counting: pool
+	 * pages are not in NR_FREE_PAGES.  Guarded because CONFIG_TEGRA_NVMAP=n
+	 * would otherwise pull a vendor header into the core MM.
+	 */
+#if IS_ENABLED(CONFIG_TEGRA_NVMAP)
+	available += nvmap_page_pool_get_unused_pages();
+#endif
 
 	if (available < 0)
 		available = 0;
