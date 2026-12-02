@@ -1250,20 +1250,11 @@ static int mocha_qpassed_mah(struct bq27x00_device_info *di)
 	return val;
 }
 
-/* mocha K-98b (30-11-2026): una capacidad del gauge es creible solo si esta cerca del
- * diseno.  Medido en el mocha: FCC/TRUEFCC han dado 131, 187, 191, 947, 1158 y 3635 mAh en
- * dias distintos para la misma celda, mientras el contador de coulombs dice ~1140 mAh
- * (148 mAh por 13 puntos; y del 54 % al 20 % en 27 min con ~600 mA de media, que tampoco
- * cuadra con 3635).  Publicar el maximo de esas dos cifras alimenta autonomia, avisos de
- * bateria baja y apagados con numeros que cambian de un arranque a otro. */
-static bool mocha_cap_plausible(const struct bq27x00_device_info *di, int fcc)
-{
-	if (fcc <= 0 || di->charge_design_full <= 0)
-		return false;
-	/* entre el 25 % y el 120 % del diseno: por debajo de ahi el gauge no esta aprendiendo */
-	return fcc * 4 >= di->charge_design_full &&
-	       fcc * 10 <= di->charge_design_full * 12;
-}
+/* K-98b (30-11-2026) tenia aqui un filtro de plausibilidad (25 %..120 % del diseno).  Fuera:
+ * no lo llamaba ninguna ruta (el grep solo encontraba la definicion) y comparaba mAh del gauge
+ * contra charge_design_full, que en este driver esta en uAh (ILMD -> 6500000 en esta tablet),
+ * o sea habria rechazado siempre.  Las unidades y la banda util estan ahora en
+ * mocha_fcc_fallback (K-98d). */
 
 /* mocha K-98d (01-12-2026): dejar charge_full/charge_now sin publicar mientras el aprendizaje
  * por coulombes no llega es una regresion mia: healthd y BatteryStats pierden los mAh (sysfs
@@ -1274,16 +1265,21 @@ static bool mocha_cap_plausible(const struct bq27x00_device_info *di, int fcc)
  * gastada esta justo ahi; K-98b seguira filtrando cuando si haya aprendizaje. */
 static int mocha_fcc_fallback(const struct bq27x00_device_info *di)
 {
-	int design = di->charge_design_full;
+	int design_mah = di->charge_design_full / 1000;	/* uAh -> mAh */
 	int cand;
 
-	if (design <= 0)
+	/* UNIDADES (la pifiada del 01-12-2026): charge_design_full viene de ILMD y se publica
+	 * tal cual en CHARGE_FULL_DESIGN, o sea en uAh (6500000), mientras true_fcc y
+	 * full_charge_cap del gauge estan en mAh (medido el 02-12-2026: TRUEFCC=1517,
+	 * FCC=2080).  Compararlas a pelo hacia que la banda nunca se cumpliera y charge_full
+	 * siguiera saliendo vacio de sysfs. */
+	if (design_mah <= 0)
 		return 0;
 
 	cand = di->cache.true_fcc;
-	if (cand * 20 < design || cand * 4 > design * 3)
+	if (cand * 20 < design_mah || cand * 4 > design_mah * 3)
 		cand = di->cache.full_charge_cap;
-	if (cand * 20 < design || cand * 4 > design * 3)
+	if (cand * 20 < design_mah || cand * 4 > design_mah * 3)
 		return 0;
 
 	return cand;
@@ -1541,18 +1537,30 @@ static int bq27x00_battery_get_property(struct power_supply *psy,
 		 * sin aprendizaje no hay CHARGE_FULL. */
 		if (di->pub_fcc <= 0) {
 			int fb = mocha_fcc_fallback(di);
+			/* El gauge se lee a menudo; solo avisamos cuando cambian los numeros.
+			 * Con dev_info_ratelimited puro el arranque sacaba cuatro lineas iguales
+			 * en 40 ms y tapaba el dmesg util. */
+			static int firma_avisada;
+			int firma = fb * 1000003 + di->cache.full_charge_cap * 17 +
+				  di->cache.true_fcc;
 
-			if (fb > 0) {
-				dev_info_ratelimited(di->dev,
-					"mocha K-98d: sin aprendizaje por coulombes; publico la capacidad del gauge: %d mAh (FCC=%d TRUEFCC=%d)\n",
-					fb, di->cache.full_charge_cap,
-					di->cache.true_fcc);
-				return bq27x00_simple_value(1000 * fb, val);
+			if (firma != firma_avisada) {
+				firma_avisada = firma;
+				if (fb > 0)
+					dev_info(di->dev,
+						"mocha K-98d: sin aprendizaje por coulombes; publico la capacidad del gauge: %d mAh (FCC=%d TRUEFCC=%d, diseno %d uAh)\n",
+						fb, di->cache.full_charge_cap,
+						di->cache.true_fcc,
+						di->charge_design_full);
+				else
+					dev_info(di->dev,
+						"mocha K-98d: sin capacidad creible (FCC=%d TRUEFCC=%d mAh, diseno %d uAh)\n",
+						di->cache.full_charge_cap,
+						di->cache.true_fcc,
+						di->charge_design_full);
 			}
-			dev_info_ratelimited(di->dev,
-				"mocha K-98d: sin capacidad creible (FCC=%d TRUEFCC=%d mAh)\n",
-				di->cache.full_charge_cap,
-				di->cache.true_fcc);
+			if (fb > 0)
+				return bq27x00_simple_value(1000 * fb, val);
 			return -ENODATA;
 		}
 		ret = bq27x00_simple_value(1000 * (di->pub_fcc > 0 ? di->pub_fcc :
