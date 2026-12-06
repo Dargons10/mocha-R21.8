@@ -604,9 +604,16 @@ static void tfa98xx_download(struct work_struct *work)
 
 	mutex_lock(&tfa98xx->fw_lock);
 
-	/* wait the clock stable */
-	if (codec->dapm.bias_level == SND_SOC_BIAS_OFF)
-		goto unlock; /* impossible to get the clock */
+	/*
+	 * This codec has no DAPM widgets, so with idle_bias_off=1 its bias_level
+	 * stays SND_SOC_BIAS_OFF forever and gating the download on it skipped the
+	 * firmware download forever (the amp never booted -> dead speaker even
+	 * though AudioFlinger was writing frames).  What the download actually
+	 * needs is the chip out of powerdown so I2C answers, so power it up here.
+	 */
+	ret = tfa98xx_power(codec, true);
+	if (ret < 0)
+		goto unlock;
 
 	ret = tfa98xx_wait_clock(codec);
 	if (ret < 0)
