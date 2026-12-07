@@ -876,15 +876,34 @@ static int tfa98xx_firmware_put(struct tfa98xx_priv *tfa98xx, unsigned long id, 
 static void tfa98xx_container_loaded(const struct firmware *cont, void *context)
 {
        struct tfa98xx_priv *tfa98xx = context;
+       struct i2c_client *client;
+       unsigned int addr;
+       char name[64];
+
        release_firmware(cont);
        printk("tfa98xx_container_loaded\n");
 
+       /*
+        * The TFA9890 at 0x34 drives the left speaker and the one at
+        * 0x37 drives the right one.  Load the matching per-channel
+        * speaker/preset/EQ profiles instead of the left ones on both
+        * amplifiers (the vendor blobs for both channels are shipped).
+        */
+       client = to_i2c_client(tfa98xx->codec->dev);
+       addr = client ? client->addr : 0;
+
        tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_BOOT, "tfa9890_boot.patch");
        tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_ROM, "tfa9890_rom.patch" );
-       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_SPEAKER, "tfa9890_left.speaker" );
+       snprintf(name, sizeof(name), "tfa9890_%s.speaker",
+		addr == 0x37 ? "right" : "left");
+       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_SPEAKER, name);
        tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_CONFIG, "tfa9890.config" );
-       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_PRESET, "tfa9890_left_music.preset" );
-       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_EQUALIZER, "tfa9890_left_music.eq" );
+       snprintf(name, sizeof(name), "tfa9890_%s_music.preset",
+		addr == 0x37 ? "right" : "left");
+       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_PRESET, name);
+       snprintf(name, sizeof(name), "tfa9890_%s_music.eq",
+		addr == 0x37 ? "right" : "left");
+       tfa98xx_firmware_put(tfa98xx, TFA98XX_FW_EQUALIZER, name);
 
 }
 
