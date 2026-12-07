@@ -92,6 +92,7 @@ struct tfa98xx_priv {
 	unsigned int fmt;
 	bool dsp_crash;
 	bool recalib;
+	unsigned int retry_delay_ms;
 };
 
 static int tfa98xx_bulk_read(struct snd_soc_codec *codec,
@@ -730,10 +731,20 @@ unmute:
 unlock:
 	mutex_unlock(&tfa98xx->fw_lock);
 
-	/* retry in a late time if fail */
+	/*
+	 * Retry with exponential backoff (100 ms doubling up to 10 s) while the
+	 * I2S clock is missing: the speaker path (rt5671-aif2) only carries a
+	 * clock once something actually plays, and a fixed 10 ms retry produced
+	 * ~7000 log lines during a quiet boot before the first playback.
+	 */
 	if (ret < 0) {
+		if (tfa98xx->retry_delay_ms < 10000)
+			tfa98xx->retry_delay_ms <<= 1;
 		queue_delayed_work(tfa98xx->workqueue,
-			&tfa98xx->download_work, msecs_to_jiffies(10));
+			&tfa98xx->download_work,
+			msecs_to_jiffies(tfa98xx->retry_delay_ms));
+	} else {
+		tfa98xx->retry_delay_ms = 100;
 	}
 }
 
@@ -910,6 +921,7 @@ static int tfa98xx_probe(struct snd_soc_codec *codec)
 
 	INIT_DELAYED_WORK(&tfa98xx->monitor_work, tfa98xx_monitor);
 	INIT_DELAYED_WORK(&tfa98xx->download_work, tfa98xx_download);
+	tfa98xx->retry_delay_ms = 100;
 
 	codec->bulk_write_raw = tfa98xx_bulk_write;
 	snd_soc_codec_set_drvdata(codec, tfa98xx);
