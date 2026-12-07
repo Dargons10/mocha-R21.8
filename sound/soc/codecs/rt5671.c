@@ -3623,6 +3623,58 @@ static int rt5671_set_dai_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	return 0;
 }
 
+/*
+ * Configure the I2S2 interface as I2S master (16 bit) at the current
+ * HIFI rate for the internal speaker loopback used when an external
+ * amplifier (TFA9890) is fed from the codec:
+ *   I2S1 RX -> mono DAC -> mono ADC -> IF2 ADC -> AIF2TX -> I2S2 -> amp
+ * The machine driver calls this when the internal speaker DAPM path
+ * becomes active: the codec-to-codec SPK dai links never run a PCM
+ * stream, so I2S2 would otherwise never be configured through
+ * hw_params and the amplifier would never receive a clock.
+ */
+int rt5671_spk_loop_config(struct snd_soc_codec *codec, int enable)
+{
+	struct rt5671_priv *rt5671 = snd_soc_codec_get_drvdata(codec);
+	unsigned int val_clk, mask_clk;
+	int rate, pre_div, bclk_ms;
+
+	if (!enable)
+		return 0;
+
+	if (rt5671->sysclk <= 0)
+		return -EINVAL;
+
+	rate = rt5671->lrck[RT5671_AIF1] ? : 48000;
+	pre_div = get_clk_info(rt5671->sysclk, rate);
+	if (pre_div < 0) {
+		dev_err(codec->dev, "spk loop: unsupported clock setting\n");
+		return -EINVAL;
+	}
+
+	bclk_ms = rt5671->pdata.bclk_32fs[RT5671_AIF2] ? 0 : 1;
+	rt5671->lrck[RT5671_AIF2] = rate;
+	rt5671->bclk[RT5671_AIF2] = rate * (32 << bclk_ms);
+
+	dev_info(codec->dev,
+		"spk loop: I2S2 master rate=%d sysclk=%d pre_div=%d bclk=%d\n",
+		rate, rt5671->sysclk, pre_div, rt5671->bclk[RT5671_AIF2]);
+
+	/* I2S format, 16 bit word length, master, no inversion */
+	rt5671->master[RT5671_AIF2] = 1;
+	snd_soc_update_bits(codec, RT5671_I2S2_SDP,
+		RT5671_I2S_DL_MASK | RT5671_I2S_MS_MASK |
+		RT5671_I2S_BP_MASK | RT5671_I2S_DF_MASK, 0);
+
+	mask_clk = RT5671_I2S_BCLK_MS2_MASK | RT5671_I2S_PD2_MASK;
+	val_clk = bclk_ms << RT5671_I2S_BCLK_MS2_SFT |
+		pre_div << RT5671_I2S_PD2_SFT;
+	snd_soc_update_bits(codec, RT5671_ADDA_CLK1, mask_clk, val_clk);
+
+	return 0;
+}
+EXPORT_SYMBOL(rt5671_spk_loop_config);
+
 static int rt5671_set_dai_sysclk(struct snd_soc_dai *dai,
 		int clk_id, unsigned int freq, int dir)
 {

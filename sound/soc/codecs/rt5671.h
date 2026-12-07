@@ -2088,4 +2088,6 @@ struct rt5671_priv {
 int rt5671_conn_mux_path(struct snd_soc_codec *codec,
 		char *widget_name, char *path_name);
 
+int rt5671_spk_loop_config(struct snd_soc_codec *codec, int enable);
+
 #endif /* __RT5671_H__ */
