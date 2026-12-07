@@ -331,8 +331,9 @@ out:
 		struct nvhost_job *j;
 		int total = 0;
 		list_for_each_entry(j, &cdma->sync_queue, list) {
-			if (j->timeout == 0) continue;
 			int i;
+
+			if (j->timeout == 0) continue;
 			for (i = 0; i < j->num_syncpts; ++i) {
 				nvhost_cdma_finalize_job_incrs(syncpt, j->sp + i);
 				if (j->sp[i].waitbase != NVSYNCPT_INVALID)
@@ -342,7 +343,7 @@ out:
 			total++;
 		}
 		if (total)
-			dev_info(&dev->dev, "mocha K-81 FIX: rescate agresivo %d job(s) en %s.%d: fences liberados \u2713\n",
+			dev_info(&dev->dev, "mocha K-81 FIX: rescate agresivo %d job(s) en %s.%d: fences liberados\n",
 				total, dev->name, dev->id);
 	}
 
