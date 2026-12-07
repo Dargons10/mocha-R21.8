@@ -82,6 +82,7 @@ struct tegra_rt5671 {
 	struct snd_soc_card *pcard;
 	struct delayed_work spk_work;
 	int spk_path_active;
+	unsigned int spk_retry;
 };
 
 static int tegra_rt5671_set_clock(struct snd_soc_pcm_runtime *rtd,
@@ -307,6 +308,21 @@ static void tegra_rt5671_spk_work(struct work_struct *work)
 
 		dev_info(card->dev,
 			"spk path: I2S2 loopback config rc=%d\n", rc);
+
+		/*
+		 * sysclk is only programmed by the HIFI hw_params, so the
+		 * first speaker activation after boot can race the codec
+		 * clock setup and get -EINVAL.  Retry a few times while the
+		 * path is still active instead of leaving the loopback
+		 * unconfigured until the next stream.
+		 */
+		if (rc == -EINVAL && machine->spk_path_active &&
+			    machine->spk_retry < 10) {
+			machine->spk_retry++;
+			schedule_delayed_work(&machine->spk_work,
+					      msecs_to_jiffies(300));
+			return;
+		}
 	} else {
 		dev_err(card->dev, "spk path: HIFI codec not bound\n");
 	}
@@ -357,6 +373,7 @@ static int tegra_rt5671_event_int_spk(struct snd_soc_dapm_widget *w,
 	if (SND_SOC_DAPM_EVENT_ON(event)) {
 		if (!machine->spk_path_active) {
 			machine->spk_path_active = 1;
+			machine->spk_retry = 0;
 			dev_info(card->dev, "spk path: ON (%s)\n", w->name);
 			/*
 			 * Defer: the HIFI hw_params (sysclk/lrck) may not
