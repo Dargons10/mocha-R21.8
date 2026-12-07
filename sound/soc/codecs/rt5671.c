@@ -4477,7 +4477,7 @@ MODULE_DEVICE_TABLE(i2c, rt5671_i2c_id);
 
 static int rt5671_parse_dt(struct rt5671_priv *rt5671, struct device_node *np)
 {
-	u32 val32[4];
+	u32 val32[4] = { 0 };
 
 	of_property_read_u32(np, "realtek,jd_mode", &rt5671->pdata.jd_mode);
 
