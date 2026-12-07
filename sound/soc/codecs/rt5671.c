@@ -1151,6 +1151,20 @@ static int check_dac_monor_asrc_source(struct snd_soc_dapm_widget *source,
 	return is_using_asrc(codec, RT5671_ASRC_2, 4);
 }
 
+/*
+ * Speaker filter power path (ported from the SmokeR rt5671 driver).
+ * The mono DAC filters feed DAC L2/R2, the internal speaker path. They are
+ * otherwise only powered through the ASRC, which does not track at <=48 kHz,
+ * leaving the speaker DAC unpowered and the amp silent. Power them from I2S1
+ * while I2S1 is master.
+ */
+static int is_i2s1_master(struct snd_soc_dapm_widget *source,
+			  struct snd_soc_dapm_widget *sink)
+{
+	return (snd_soc_read(source->codec, RT5671_I2S1_SDP) &
+		RT5671_I2S_MS_MASK) == RT5671_I2S_MS_M;
+}
+
 /* Digital Mixer */
 static const struct snd_kcontrol_new rt5671_sto1_adc_l_mix[] = {
 	SOC_DAPM_SINGLE("ADC1 Switch", RT5671_STO1_ADC_MIXER,
@@ -2914,6 +2928,17 @@ static const struct snd_soc_dapm_route rt5671_dapm_routes[] = {
 	{ "dac mono left filter", NULL, "DAC MONO L ASRC", check_dac_monol_asrc_source },
 	{ "dac mono right filter", NULL, "DAC MONO R ASRC", check_dac_monor_asrc_source },
 	{ "dac stereo1 filter", NULL, "DAC STO ASRC", check_dac_sto_asrc_source },
+
+	/* Filter power from I2S1 while I2S1 is master (SmokeR). Without these
+	 * the mono DAC filters are only powered via the ASRC (off at <=48 kHz),
+	 * so DAC L2/R2 (speaker) never get power. */
+	{ "dac stereo1 filter", NULL, "I2S1", is_i2s1_master },
+	{ "dac mono left filter", NULL, "I2S1", is_i2s1_master },
+	{ "dac mono right filter", NULL, "I2S1", is_i2s1_master },
+	{ "adc stereo1 filter", NULL, "I2S1", is_i2s1_master },
+	{ "adc stereo2 filter", NULL, "I2S1", is_i2s1_master },
+	{ "adc mono left filter", NULL, "I2S1", is_i2s1_master },
+	{ "adc mono right filter", NULL, "I2S1", is_i2s1_master },
 
 	{"I2S1", NULL, "I2S1 ASRC"},
 	{"I2S2", NULL, "I2S2 ASRC"},
