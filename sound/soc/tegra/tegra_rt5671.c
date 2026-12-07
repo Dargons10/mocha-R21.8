@@ -80,6 +80,8 @@ struct tegra_rt5671 {
 	struct regulator *mic_reg;
 	struct regulator *dmic_reg;
 	struct snd_soc_card *pcard;
+	struct delayed_work spk_work;
+	int spk_path_active;
 };
 
 static int tegra_rt5671_set_clock(struct snd_soc_pcm_runtime *rtd,
@@ -267,6 +269,60 @@ static struct snd_soc_ops tegra_rt5671_ops = {
 	.shutdown = tegra_rt5671_shutdown,
 };
 
+static int tegra_rt5671_spk_hw_params(struct snd_pcm_substream *substream,
+	struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+
+	/*
+	 * The rt5671 I2S2 must be master to feed the TFA9890 amplifiers.
+	 * The SPK links carry CBS_CFS because tfa98xx_set_format() only
+	 * accepts that value (the TFA is always the I2S slave), but
+	 * rt5671_set_dai_fmt() would then also configure the rt5671 as
+	 * slave and no master would drive the bus.  Re-point the cpu dai
+	 * at master here: machine hw_params runs before the dai hw_params
+	 * (soc_pcm_hw_params).
+	 */
+	return snd_soc_dai_set_fmt(rtd->cpu_dai,
+		SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+		SND_SOC_DAIFMT_CBM_CFM);
+}
+
+static struct snd_soc_ops tegra_rt5671_spk_ops = {
+	.hw_params = tegra_rt5671_spk_hw_params,
+};
+
+static void tegra_rt5671_spk_work(struct work_struct *work)
+{
+	struct tegra_rt5671 *machine =
+		container_of(work, struct tegra_rt5671, spk_work.work);
+	struct snd_soc_card *card = machine->pcard;
+	struct snd_soc_codec *rt5671_codec;
+	struct snd_soc_pcm_runtime *rtd;
+	int i;
+
+	rt5671_codec = card->rtd[DAI_LINK_HIFI].codec;
+	if (rt5671_codec) {
+		int rc = rt5671_spk_loop_config(rt5671_codec, 1);
+
+		dev_info(card->dev,
+			"spk path: I2S2 loopback config rc=%d\n", rc);
+	} else {
+		dev_err(card->dev, "spk path: HIFI codec not bound\n");
+	}
+
+	for (i = DAI_LINK_LEFT_SPK; i <= DAI_LINK_RIGHT_SPK; i++) {
+		rtd = &card->rtd[i];
+		if (rtd->codec_dai && rtd->codec_dai->driver->ops->digital_mute) {
+			int rc = rtd->codec_dai->driver->ops->digital_mute(
+				rtd->codec_dai, 0);
+
+			dev_info(card->dev, "spk path: wake %s rc=%d\n",
+				rtd->codec_dai->name, rc);
+		}
+	}
+}
+
 static int tegra_rt5671_event_int_spk(struct snd_soc_dapm_widget *w,
 					struct snd_kcontrol *k, int event)
 {
@@ -283,11 +339,50 @@ static int tegra_rt5671_event_int_spk(struct snd_soc_dapm_widget *w,
 			regulator_disable(machine->spk_reg);
 	}
 
-	if (!(machine->gpio_requested & GPIO_SPKR_EN))
-		return 0;
-
-	gpio_set_value_cansleep(pdata->gpio_spkr_en,
+	if (machine->gpio_requested & GPIO_SPKR_EN)
+		gpio_set_value_cansleep(pdata->gpio_spkr_en,
 				!!SND_SOC_DAPM_EVENT_ON(event));
+
+	/*
+	 * The TFA9890 amplifiers are fed digitally from the rt5671 I2S2
+	 * TX through an internal loopback of the HIFI stream received on
+	 * I2S1 (I2S1 RX -> mono DAC -> mono ADC -> IF2 ADC -> AIF2TX ->
+	 * I2S2 -> TFA9890).  The codec-to-codec SPK dai links never run
+	 * a PCM stream, so neither the I2S2 master configuration nor the
+	 * amplifier wake-up would ever happen through the normal stream
+	 * path.  Drive both from the internal speaker DAPM widgets: the
+	 * audio policy XML turns "Int Left/Right Spk Switch" on when a
+	 * speaker stream starts and off when it stops.
+	 */
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		if (!machine->spk_path_active) {
+			machine->spk_path_active = 1;
+			dev_info(card->dev, "spk path: ON (%s)\n", w->name);
+			/*
+			 * Defer: the HIFI hw_params (sysclk/lrck) may not
+			 * have run yet when the XML applies the switch.
+			 */
+			schedule_delayed_work(&machine->spk_work,
+					      msecs_to_jiffies(150));
+		}
+	} else {
+		struct snd_soc_pcm_runtime *rtd;
+		int i;
+
+		if (machine->spk_path_active) {
+			machine->spk_path_active = 0;
+			dev_info(card->dev, "spk path: OFF (%s)\n", w->name);
+			cancel_delayed_work_sync(&machine->spk_work);
+
+			for (i = DAI_LINK_LEFT_SPK; i <= DAI_LINK_RIGHT_SPK; i++) {
+				rtd = &card->rtd[i];
+				if (rtd->codec_dai &&
+				    rtd->codec_dai->driver->ops->digital_mute)
+					rtd->codec_dai->driver->ops->digital_mute(
+						rtd->codec_dai, 1);
+			}
+		}
+	}
 
 	return 0;
 }
@@ -490,6 +585,7 @@ static struct snd_soc_dai_link tegra_rt5671_dai[NUM_DAI_LINKS] = {
 		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 				SND_SOC_DAIFMT_CBS_CFS,
 		.params = &tegra_rt5671_spk_params,
+		.ops = &tegra_rt5671_spk_ops,
 		.ignore_pmdown_time = 1,
 	},
 	[DAI_LINK_RIGHT_SPK] = {
@@ -501,6 +597,7 @@ static struct snd_soc_dai_link tegra_rt5671_dai[NUM_DAI_LINKS] = {
 		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 				SND_SOC_DAIFMT_CBS_CFS,
 		.params = &tegra_rt5671_spk_params,
+		.ops = &tegra_rt5671_spk_ops,
 		.ignore_pmdown_time = 1,
 	},
 
@@ -717,6 +814,7 @@ static int tegra_rt5671_driver_probe(struct platform_device *pdev)
 
 	machine->pdata = pdata;
 	machine->pcard = card;
+	INIT_DELAYED_WORK(&machine->spk_work, tegra_rt5671_spk_work);
 
 	ret = tegra_asoc_utils_init(&machine->util_data, &pdev->dev, card);
 	if (ret)
