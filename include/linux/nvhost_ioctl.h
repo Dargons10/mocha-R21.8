@@ -316,6 +316,39 @@ struct nvhost_submit_args {
 	__u64 fences;
 };
 
+/*
+ * Legacy 120-byte submit ABI (stock NVIDIA 3.10 kernel). The vendor camera
+ * blobs (libnvrm / libnvos) were built against this layout and issue
+ * _IOWR('H', 26, <120-byte struct>) == 0xc078481a through a raw
+ * syscall(__NR_ioctl), which bypasses any userspace LD_PRELOAD interposer.
+ * Our NVHOST_IOCTL_CHANNEL_SUBMIT uses the 128-byte layout above, so the
+ * 120-byte command number does not match it and falls through to -ENOTTY.
+ * bus_client.c translates this variant into the 128-byte struct, preserving
+ * 'flags' (NVHOST_SUBMIT_FLAG_SYNC_FENCE_FD) so the caller gets a real fence
+ * fd back instead of a raw syncpoint.
+ */
+struct nvhost_submit_args_legacy {
+	__u32 submit_version;
+	__u32 num_syncpt_incrs;
+	__u32 num_cmdbufs;
+	__u32 num_relocs;
+	__u32 num_waitchks;
+	__u32 timeout;
+	__u32 syncpt_incrs;	/* 32-bit pointer to struct nvhost_syncpt_incr[] */
+	__u32 fence;		/* Return value */
+	__u64 cmdbuf_exts;
+	__u32 flags;
+	__u32 reserved;
+	__u64 pad[2];
+	__u64 cmdbufs;
+	__u64 relocs;
+	__u64 reloc_shifts;
+	__u64 waitchks;
+	__u64 waitbases;
+	__u64 class_ids;
+	__u64 fences;
+};
+
 struct nvhost_set_ctxswitch_args {
 	__u32 num_cmdbufs_save;
 	__u32 num_save_incrs;
@@ -376,6 +409,12 @@ struct nvhost_set_ctxswitch_args {
 /* ioctls added for 64bit compatibility */
 #define NVHOST_IOCTL_CHANNEL_SUBMIT	\
 	_IOWR(NVHOST_IOCTL_MAGIC, 26, struct nvhost_submit_args)
+/* Legacy 120-byte submit variant emitted by the vendor camera blobs via raw
+ * syscall (bypasses the userspace nvhost_submit_shim translator); same nr 26
+ * but sizeof == 120, so the command number is 0xc078481a instead of
+ * 0xc080481a. Translated into the 128-byte struct in bus_client.c. */
+#define NVHOST_IOCTL_CHANNEL_SUBMIT_LEGACY	\
+	_IOWR(NVHOST_IOCTL_MAGIC, 26, struct nvhost_submit_args_legacy)
 #define	NVHOST_IOCTL_CHANNEL_MODULE_REGRDWR	\
 	_IOWR(NVHOST_IOCTL_MAGIC, 27, struct nvhost_ctrl_module_regrdwr_args)
 

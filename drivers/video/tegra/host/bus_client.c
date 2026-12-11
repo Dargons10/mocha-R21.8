@@ -1089,6 +1089,61 @@ static long nvhost_channelctl(struct file *filp,
 				args->timeout, args->fence);
 		break;
 	}
+	case NVHOST_IOCTL_CHANNEL_SUBMIT_LEGACY:
+	{
+		/*
+		 * The vendor camera blobs submit with the stock 3.10 120-byte
+		 * layout through a raw syscall, so the command number never
+		 * reaches the userspace nvhost_submit_shim translator and lands
+		 * here as -ENOTTY. Convert it to the 128-byte struct in place.
+		 * The blob's stock 2015 ABI sends flags == 0 (its struct has no
+		 * way to ask for a fence), so we must TURN ON
+		 * NVHOST_SUBMIT_FLAG_SYNC_FENCE_FD right here, exactly like the
+		 * userspace nvhost_submit_shim does in its default 'handoff'
+		 * mode (translated.flags = legacy->flags | (1u<<kFlagSyncFenceFd)).
+		 * Merely copying args120->flags leaves the bit clear, so
+		 * nvhost_ioctl_channel_submit() skips nvhost_sync_create_fence_fd()
+		 * and stores a raw syncpoint number (or plain 0) in 'fence'; the
+		 * HAL wraps it in android::Fence, the blob cannot wait on it
+		 * ("Waiting on the syncpt semaphore failed 0x2" = ENOENT, not a
+		 * sync object) and every capture request stalls for its full
+		 * timeout until the CameraServiceWatchdog aborts cameraserver.
+		 */
+		struct nvhost_submit_args_legacy *args120 = (void *)buf;
+		struct nvhost_submit_args args;
+
+		BUILD_BUG_ON(sizeof(struct nvhost_submit_args_legacy) != 120);
+		BUILD_BUG_ON(NVHOST_IOCTL_CHANNEL_SUBMIT_LEGACY != 0xc078481a);
+
+		memset(&args, 0, sizeof(args));
+		args.submit_version   = args120->submit_version;
+		args.num_syncpt_incrs = args120->num_syncpt_incrs;
+		args.num_cmdbufs      = args120->num_cmdbufs;
+		args.num_relocs       = args120->num_relocs;
+		args.num_waitchks     = args120->num_waitchks;
+		args.timeout          = args120->timeout;
+		args.flags            = args120->flags | BIT(NVHOST_SUBMIT_FLAG_SYNC_FENCE_FD);
+		args.syncpt_incrs     = args120->syncpt_incrs;
+		args.cmdbuf_exts      = args120->cmdbuf_exts;
+		args.cmdbufs          = args120->cmdbufs;
+		args.relocs           = args120->relocs;
+		args.reloc_shifts     = args120->reloc_shifts;
+		args.waitchks         = args120->waitchks;
+		args.waitbases        = args120->waitbases;
+		args.class_ids        = args120->class_ids;
+		args.fences           = args120->fences;
+
+		err = nvhost_ioctl_channel_submit(priv, &args);
+		args120->fence = args.fence;
+		if (err)
+			nvhost_diag(NVHOST_DIAG_SUBMIT_ERR, err,
+				"submit120 %s err=%d ver=%u syncpt_incrs=%u cmdbufs=%u relocs=%u waitchks=%u timeout=%u fence=%u\n",
+				dev_name(dev), err, args120->submit_version,
+				args120->num_syncpt_incrs, args120->num_cmdbufs,
+				args120->num_relocs, args120->num_waitchks,
+				args120->timeout, args120->fence);
+		break;
+	}
 	case NVHOST_IOCTL_CHANNEL_SET_ERROR_NOTIFIER:
 		err = nvhost_init_error_notifier(priv->ch,
 			(struct nvhost_set_error_notifier *)buf);
